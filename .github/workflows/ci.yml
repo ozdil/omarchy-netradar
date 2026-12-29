@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifest.json and plugin ID
+        run: |
+          jq -e '.schemaVersion == 1 and .id == "ozdil.netradar" and .version == "1.4.0"' manifest.json >/dev/null
+          PLUGIN_ID="$(jq -r '.id' manifest.json)"
+          LC_ALL=C bash -c '[[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $1 != *..* && $1 != omarchy.* ]]' _ "$PLUGIN_ID"
+
+      - name: Lint launcher scripts with shellcheck
+        run: shellcheck netradar netradar-dashboard netradar-status
+
+      - name: Check Rust toolchain
+        run: rustc --version && cargo --version && cargo clippy --version
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test

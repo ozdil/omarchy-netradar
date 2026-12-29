@@ -7,8 +7,8 @@ pub struct VendorInfo {
 }
 
 pub fn lookup_vendor(mac: &str) -> VendorInfo {
-    let clean = mac.to_uppercase().replace(['-', ':', '.'], "");
-    if clean.len() < 6 {
+    let clean = mac.to_ascii_uppercase().replace(['-', ':', '.'], "");
+    if clean.len() < 6 || !clean.bytes().take(6).all(|b| b.is_ascii_hexdigit()) {
         return VendorInfo {
             name: "Unknown Device",
             category: "generic",
@@ -217,7 +217,7 @@ pub fn lookup_vendor(mac: &str) -> VendorInfo {
 
         // Huawei
         "001882" | "001E10" | "00259E" | "002E44" | "0425C5" | "08E84F" | "104780" | "145798"
-        | "24DF6A" | "346B46" | "404D8E" | "4846FB" | "707B53" | "844bf0" | "A0086F" => {
+        | "24DF6A" | "346B46" | "404D8E" | "4846FB" | "707B53" | "844BF0" | "A0086F" => {
             VendorInfo {
                 name: "Huawei Device Co.",
                 category: "phone",

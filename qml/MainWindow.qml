@@ -22,6 +22,8 @@ Rectangle {
     property string searchQuery: ""
     property string selectedCategory: "all"
     property bool isScanning: false
+    property bool hasScanned: false
+    property string scanError: ""
     property string copyNotice: ""
 
     // Editing Alias state
@@ -48,34 +50,53 @@ Rectangle {
     }
 
     function isValidMac(mac) {
-        return typeof mac === "string" && /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(mac.trim())
+        return typeof mac === "string" && /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(mac)
     }
 
     function isValidIp(ip) {
-        return typeof ip === "string" && /^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip.trim())
+        if (typeof ip !== "string") return false
+        if (ip.length === 0 || ip.length > 15 || ip.charAt(0) === "-") return false
+        if (!/^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(ip)) return false
+        var parts = ip.split(".")
+        var o0 = Number(parts[0])
+        var o1 = Number(parts[1])
+        var o2 = Number(parts[2])
+        var o3 = Number(parts[3])
+        if (o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255) return false
+        if (o0 === 127) return true
+        if (o0 === 10) return true
+        if (o0 === 172 && o1 >= 16 && o1 <= 31) return true
+        if (o0 === 192 && o1 === 168) return true
+        if (o0 === 169 && o1 === 254) return true
+        return false
     }
 
     function scan() {
         if (scanProc.running) return
         root.isScanning = true
+        root.scanError = ""
+        scanProc.errText = ""
         scanProc.command = [root.resolveEnginePath(), "--scan"]
         scanProc.running = true
     }
 
     function ping(ip) {
         if (!isValidIp(ip)) return
+        if (pingProc.running) pingProc.running = false
         pingProc.command = [root.resolveEnginePath(), "--ping", ip]
         pingProc.running = true
     }
 
     function probe(ip) {
         if (!isValidIp(ip)) return
+        if (probeProc.running) probeProc.running = false
         probeProc.command = [root.resolveEnginePath(), "--probe", ip]
         probeProc.running = true
     }
 
     function toggleTrust(mac, currentTrust) {
         if (!isValidMac(mac)) return
+        if (trustProc.running) trustProc.running = false
         var flag = currentTrust ? "--untrust" : "--trust"
         trustProc.command = [root.resolveEnginePath(), flag, mac]
         trustProc.running = true
@@ -85,7 +106,8 @@ Rectangle {
 
     function saveAlias(mac, alias) {
         if (!isValidMac(mac)) return
-        var cleanAlias = String(alias || "").slice(0, 64)
+        var cleanAlias = String(alias || "").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").trim().slice(0, 64)
+        if (aliasProc.running) aliasProc.running = false
         root.pendingAliasPayload = cleanAlias
         aliasProc.command = [root.resolveEnginePath(), "--set-alias", mac]
         aliasProc.running = true
@@ -93,15 +115,18 @@ Rectangle {
     }
 
     function openWeb(ip, port) {
-        if (!isValidIp(ip) || typeof port !== "number" || port < 1 || port > 65535) return
-        actionProc.command = [root.resolveEnginePath(), "--web", ip, String(port)]
+        var p = Number(port)
+        if (!isValidIp(ip) || !Number.isInteger(p) || p < 1 || p > 65535) return
+        if (actionProc.running) actionProc.running = false
+        actionProc.command = [root.resolveEnginePath(), "--web", ip, String(p)]
         actionProc.running = true
-        root.copyNotice = I18n.t("opening_web") + ip + ":" + port
+        root.copyNotice = I18n.t("opening_web") + ip + ":" + p
         noticeTimer.restart()
     }
 
     function openSsh(ip) {
         if (!isValidIp(ip)) return
+        if (actionProc.running) actionProc.running = false
         actionProc.command = [root.resolveEnginePath(), "--ssh", ip]
         actionProc.running = true
         root.copyNotice = I18n.t("opening_ssh") + ip
@@ -109,9 +134,12 @@ Rectangle {
     }
 
     function copyText(txt, label) {
-        copyProc.command = ["wl-copy", txt]
+        var safe = String(txt || "")
+        if (safe === "") return
+        if (copyProc.running) copyProc.running = false
+        copyProc.command = ["wl-copy", "--", safe]
         copyProc.running = true
-        root.copyNotice = label + " " + I18n.t("copied") + ": " + txt
+        root.copyNotice = label + " " + I18n.t("copied") + ": " + safe
         noticeTimer.restart()
     }
 
@@ -149,25 +177,35 @@ Rectangle {
         id: scanProc
         running: false
         command: []
+        property string errText: ""
+        property bool parsedOk: false
+
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
                 var raw = String(text || "").slice(0, 65536)
                 if (!raw || raw.trim().length === 0) {
-                    root.isScanning = false
+                    scanProc.parsedOk = false
                     return
                 }
                 try {
                     var parsed = JSON.parse(raw)
+                    if (parsed && parsed.error) {
+                        root.scanError = String(parsed.error)
+                        scanProc.parsedOk = false
+                        return
+                    }
                     root.iface = parsed.interface || "wlan0"
                     root.localIp = parsed.local_ip || "127.0.0.1"
                     root.gateway = parsed.gateway || "192.168.1.1"
                     root.gatewayMac = parsed.gateway_mac || ""
                     root.arpSpoofWarning = Boolean(parsed.arp_spoof_warning)
-                    root.subnetMask = parsed.subnet_mask || 24
-                    root.deviceCount = parsed.device_count || 0
-                    root.scanDurationMs = parsed.scan_duration_ms || 0
-                    root.devices = parsed.devices || []
+                    root.subnetMask = (typeof parsed.subnet_mask === "number") ? parsed.subnet_mask : 24
+                    root.deviceCount = (typeof parsed.device_count === "number") ? parsed.device_count : 0
+                    root.scanDurationMs = (typeof parsed.scan_duration_ms === "number") ? parsed.scan_duration_ms : 0
+                    root.devices = Array.isArray(parsed.devices) ? parsed.devices : []
+                    root.scanError = ""
+                    scanProc.parsedOk = true
                     root.filterDevices()
 
                     // Update traffic speeds
@@ -187,20 +225,43 @@ Rectangle {
 
                     // Alert on new unknown devices
                     if (parsed.new_devices_detected > 0) {
+                        if (notifyProc.running) notifyProc.running = false
                         notifyProc.command = [
                             "notify-send",
                             "-u", "normal",
                             "-i", "network-wired",
+                            "--",
                             "󰈀 NetRadar: New Device",
-                            parsed.new_devices_detected + " new device(s) joined the network!"
+                            String(parsed.new_devices_detected) + " new device(s) joined the network!"
                         ]
                         notifyProc.running = true
                     }
                 } catch (err) {
-                    console.warn("Parse error:", err)
+                    scanProc.parsedOk = false
+                    root.scanError = I18n.t("scan_error")
                 }
-                root.isScanning = false
             }
+        }
+
+        stderr: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                var rawErr = String(text || "").slice(0, 512).trim()
+                if (rawErr.length > 0) {
+                    scanProc.errText = rawErr
+                }
+            }
+        }
+
+        onExited: function(exitCode) {
+            root.isScanning = false
+            root.hasScanned = true
+            if (exitCode !== 0 && root.scanError === "") {
+                root.scanError = scanProc.errText !== "" ? scanProc.errText : I18n.t("scan_error")
+            } else if (exitCode === 0 && !scanProc.parsedOk && root.scanError === "") {
+                root.scanError = I18n.t("scan_error")
+            }
+            scanProc.parsedOk = false
         }
     }
 
@@ -215,14 +276,18 @@ Rectangle {
                 if (!raw) return
                 try {
                     var res = JSON.parse(raw)
-                    if (res.ip && res.latency_ms !== null) {
-                        for (var i = 0; i < root.devices.length; i++) {
-                            if (root.devices[i].ip === res.ip) {
-                                root.devices[i].latency_ms = res.latency_ms
+                    if (res.ip && res.latency_ms !== null && res.latency_ms !== undefined && isFinite(Number(res.latency_ms))) {
+                        var updated = root.devices.slice()
+                        for (var i = 0; i < updated.length; i++) {
+                            if (updated[i].ip === res.ip) {
+                                var clone = Object.assign({}, updated[i])
+                                clone.latency_ms = Number(res.latency_ms)
+                                updated[i] = clone
+                                root.devices = updated
+                                root.filterDevices()
                                 break
                             }
                         }
-                        root.filterDevices()
                     }
                 } catch (e) {}
             }
@@ -240,14 +305,18 @@ Rectangle {
                 if (!raw) return
                 try {
                     var res = JSON.parse(raw)
-                    if (res.ip && res.services) {
-                        for (var i = 0; i < root.devices.length; i++) {
-                            if (root.devices[i].ip === res.ip) {
-                                root.devices[i].services = res.services
+                    if (res.ip && Array.isArray(res.services)) {
+                        var updated = root.devices.slice()
+                        for (var i = 0; i < updated.length; i++) {
+                            if (updated[i].ip === res.ip) {
+                                var clone = Object.assign({}, updated[i])
+                                clone.services = res.services
+                                updated[i] = clone
+                                root.devices = updated
+                                root.filterDevices()
                                 break
                             }
                         }
-                        root.filterDevices()
                         root.copyNotice = res.ip + ": " + res.services.length + " " + I18n.t("services_found")
                         noticeTimer.restart()
                     }
@@ -274,7 +343,10 @@ Rectangle {
                 root.pendingAliasPayload = ""
             }
         }
-        onExited: root.scan()
+        onExited: {
+            root.pendingAliasPayload = ""
+            root.scan()
+        }
     }
 
     Process {
@@ -304,6 +376,18 @@ Rectangle {
 
     Component.onCompleted: scan()
 
+    Component.onDestruction: {
+        if (scanProc.running) scanProc.running = false
+        if (pingProc.running) pingProc.running = false
+        if (probeProc.running) probeProc.running = false
+        if (trustProc.running) trustProc.running = false
+        if (aliasProc.running) aliasProc.running = false
+        if (copyProc.running) copyProc.running = false
+        if (actionProc.running) actionProc.running = false
+        if (notifyProc.running) notifyProc.running = false
+        if (noticeTimer.running) noticeTimer.running = false
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 20
@@ -313,21 +397,27 @@ Rectangle {
         Rectangle {
             visible: root.arpSpoofWarning
             Layout.fillWidth: true
-            implicitHeight: 42
+            implicitHeight: arpRow.implicitHeight + 20
             radius: Theme.radiusMd
-            color: "#ed8796"
+            color: Theme.accentRed
 
             RowLayout {
-                anchors.fill: parent
+                id: arpRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
                 anchors.margins: 10
                 spacing: 10
                 Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    wrapMode: Text.WordWrap
                     textFormat: Text.PlainText
                     text: " " + I18n.t("arp_warning")
                     font.family: Theme.fontFamily
                     font.bold: true
                     font.pixelSize: 12
-                    color: "#181926"
+                    color: Theme.bgDark
                 }
             }
         }
@@ -341,7 +431,7 @@ Rectangle {
                 width: 44
                 height: 44
                 radius: 12
-                color: Qt.rgba(0, 0.9, 1, 0.15)
+                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15)
                 border.color: Theme.accent
                 border.width: 1
 
@@ -349,6 +439,7 @@ Rectangle {
                     anchors.centerIn: parent
                     textFormat: Text.PlainText
                     text: "󰈀"
+                    font.family: Theme.fontFamily
                     font.pixelSize: 22
                     color: Theme.accent
                 }
@@ -356,6 +447,7 @@ Rectangle {
 
             Column {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 spacing: 3
 
                 RowLayout {
@@ -380,6 +472,7 @@ Rectangle {
                             anchors.centerIn: parent
                             textFormat: Text.PlainText
                             text: root.deviceCount + " " + I18n.t("devices")
+                            font.family: Theme.fontFamily
                             font.pixelSize: 11
                             font.bold: true
                             color: Theme.bgDark
@@ -408,11 +501,13 @@ Rectangle {
                 }
 
                 Text {
+                    width: parent.width
                     textFormat: Text.PlainText
                     text: I18n.t("interface") + ": " + root.iface + " (" + root.localIp + "/" + root.subnetMask + ") • " + I18n.t("gateway") + ": " + root.gateway + " • " + I18n.t("duration") + ": " + root.scanDurationMs + " ms"
                     font.family: Theme.fontFamily
                     font.pixelSize: 12
                     color: Theme.textMuted
+                    elide: Text.ElideRight
                 }
             }
 
@@ -480,21 +575,23 @@ Rectangle {
                     anchors.centerIn: parent
                     spacing: 8
                     Text {
+                        id: scanSpinIcon
                         textFormat: Text.PlainText
                         text: ""
                         font.family: Theme.fontFamily
                         font.pixelSize: 13
                         color: Theme.bgDark
-                        rotation: root.isScanning ? spinAnim.angle : 0
 
-                        NumberAnimation on rotation {
+                        NumberAnimation {
                             id: spinAnim
+                            target: scanSpinIcon
+                            property: "rotation"
                             running: root.isScanning
                             loops: Animation.Infinite
                             from: 0
                             to: 360
                             duration: 1000
-                            property real angle: 0
+                            onStopped: scanSpinIcon.rotation = 0
                         }
                     }
                     Text {
@@ -613,6 +710,42 @@ Rectangle {
             }
         }
 
+        // Scan Error Banner
+        Rectangle {
+            visible: root.scanError.length > 0
+            Layout.fillWidth: true
+            implicitHeight: errBannerRow.implicitHeight + 16
+            radius: Theme.radiusSm
+            color: Qt.rgba(Theme.accentRed.r, Theme.accentRed.g, Theme.accentRed.b, 0.16)
+            border.color: Theme.accentRed
+            border.width: 1
+
+            RowLayout {
+                id: errBannerRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: 10
+                spacing: 10
+
+                Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: root.scanError
+                    color: Theme.accentRed
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 12
+                }
+
+                Button {
+                    text: I18n.t("retry")
+                    onClicked: root.scan()
+                }
+            }
+        }
+
         // Copy Notice Banner
         Rectangle {
             visible: root.copyNotice.length > 0
@@ -620,12 +753,20 @@ Rectangle {
             implicitHeight: 32
             radius: Theme.radiusSm
             color: Theme.accentGreen
+            clip: true
 
             Text {
-                anchors.centerIn: parent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: root.copyNotice
                 color: Theme.bgDark
+                font.family: Theme.fontFamily
                 font.bold: true
                 font.pixelSize: 12
             }
@@ -690,18 +831,24 @@ Rectangle {
                             // Hostname, Custom Nickname, Vendor, and Badges
                             Column {
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 spacing: 4
 
                                 RowLayout {
+                                    width: parent.width
                                     spacing: 8
 
                                     // Display name or Inline Edit Input
                                     Item {
+                                        Layout.maximumWidth: root.editingMac === modelData.mac ? 240 : 280
                                         implicitWidth: root.editingMac === modelData.mac ? 220 : nameLabel.implicitWidth
                                         implicitHeight: 24
+                                        clip: true
 
                                         Text {
                                             id: nameLabel
+                                            anchors.fill: parent
+                                            verticalAlignment: Text.AlignVCenter
                                             visible: root.editingMac !== modelData.mac
                                             textFormat: Text.PlainText
                                             text: (modelData.alias && modelData.alias.length > 0) ? modelData.alias : ((modelData.hostname && modelData.hostname.length > 0) ? modelData.hostname : modelData.ip)
@@ -814,14 +961,18 @@ Rectangle {
                                             color: Theme.bgDark
                                         }
                                     }
+
+                                    Item { Layout.fillWidth: true }
                                 }
 
                                 Text {
+                                    width: parent.width
                                     textFormat: Text.PlainText
                                     text: modelData.vendor || I18n.t("unknown_vendor")
                                     font.family: Theme.fontFamily
                                     font.pixelSize: 12
                                     color: Theme.textMuted
+                                    elide: Text.ElideRight
                                 }
                             }
 
@@ -830,7 +981,7 @@ Rectangle {
                                 implicitWidth: 32
                                 implicitHeight: 32
                                 radius: Theme.radiusSm
-                                color: modelData.is_trusted ? Qt.rgba(0.65, 0.85, 0.58, 0.15) : Theme.bgSurface
+                                color: modelData.is_trusted ? Qt.rgba(Theme.accentGreen.r, Theme.accentGreen.g, Theme.accentGreen.b, 0.15) : Theme.bgSurface
                                 border.color: modelData.is_trusted ? Theme.accentGreen : Theme.border
                                 border.width: 1
 
@@ -838,6 +989,7 @@ Rectangle {
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
                                     text: "󰒢"
+                                    font.family: Theme.fontFamily
                                     font.pixelSize: 16
                                     color: modelData.is_trusted ? Theme.accentGreen : Theme.textDim
                                 }
@@ -845,7 +997,7 @@ Rectangle {
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.toggleTrust(modelData.mac, modelData.is_trusted)
+                                    onClicked: root.toggleTrust(modelData.mac, Boolean(modelData.is_trusted))
                                 }
                             }
 
@@ -854,7 +1006,8 @@ Rectangle {
                                 implicitWidth: ipText.implicitWidth + 24
                                 implicitHeight: 32
                                 radius: Theme.radiusSm
-                                color: ipBtnMouse.containsMouse ? Qt.rgba(0, 0.9, 1, 0.15) : Theme.bgSurface
+                                clip: true
+                                color: ipBtnMouse.containsMouse ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15) : Theme.bgSurface
                                 border.color: Theme.border
                                 border.width: 1
 
@@ -873,6 +1026,7 @@ Rectangle {
                                     Text {
                                         textFormat: Text.PlainText
                                         text: ""
+                                        font.family: Theme.fontFamily
                                         font.pixelSize: 11
                                         color: Theme.textMuted
                                     }
@@ -892,7 +1046,8 @@ Rectangle {
                                 implicitWidth: macText.implicitWidth + 20
                                 implicitHeight: 32
                                 radius: Theme.radiusSm
-                                color: macBtnMouse.containsMouse ? Qt.rgba(0, 0.9, 1, 0.15) : Theme.bgSurface
+                                clip: true
+                                color: macBtnMouse.containsMouse ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15) : Theme.bgSurface
                                 border.color: Theme.border
                                 border.width: 1
 
@@ -910,6 +1065,7 @@ Rectangle {
                                     Text {
                                         textFormat: Text.PlainText
                                         text: ""
+                                        font.family: Theme.fontFamily
                                         font.pixelSize: 10
                                         color: Theme.textMuted
                                     }
@@ -926,21 +1082,23 @@ Rectangle {
 
                             // Ping / Latency Pill
                             Rectangle {
+                                readonly property bool hasLatency: modelData.latency_ms !== null && modelData.latency_ms !== undefined
                                 implicitWidth: Math.max(68, latText.implicitWidth + 16)
                                 implicitHeight: 32
                                 radius: Theme.radiusSm
-                                color: modelData.latency_ms !== null ? Qt.rgba(0.65, 0.85, 0.58, 0.15) : Theme.bgSurface
-                                border.color: modelData.latency_ms !== null ? Theme.accentGreen : Theme.border
+                                color: hasLatency ? Qt.rgba(Theme.accentGreen.r, Theme.accentGreen.g, Theme.accentGreen.b, 0.15) : Theme.bgSurface
+                                border.color: hasLatency ? Theme.accentGreen : Theme.border
                                 border.width: 1
 
                                 Text {
                                     id: latText
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
-                                    text: modelData.latency_ms !== null && modelData.latency_ms !== undefined ? (modelData.latency_ms.toFixed(1) + " ms") : I18n.t("btn_ping")
+                                    text: (modelData.latency_ms !== null && modelData.latency_ms !== undefined) ? (Number(modelData.latency_ms).toFixed(1) + " ms") : I18n.t("btn_ping")
+                                    font.family: Theme.fontFamily
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: modelData.latency_ms !== null ? Theme.accentGreen : Theme.textMuted
+                                    color: (modelData.latency_ms !== null && modelData.latency_ms !== undefined) ? Theme.accentGreen : Theme.textMuted
                                 }
 
                                 MouseArea {
@@ -1113,25 +1271,51 @@ Rectangle {
                         }
                     }
                 }
+                Item {
+                    anchors.fill: parent
+                    visible: root.filteredDevices.length === 0
+
+                    Text {
+                        anchors.centerIn: parent
+                        width: parent.width - 40
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: {
+                            if (root.isScanning && root.devices.length === 0) return I18n.t("scanning")
+                            if (root.scanError !== "" && root.devices.length === 0) return I18n.t("scan_error")
+                            if (root.devices.length === 0 && root.hasScanned) return I18n.t("no_devices")
+                            if (root.devices.length === 0) return I18n.t("scanning")
+                            return I18n.t("no_matches")
+                        }
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 13
+                        color: Theme.textMuted
+                    }
+                }
             }
         }
 
         // Footer Bar
         RowLayout {
             Layout.fillWidth: true
+            spacing: 12
 
             Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: "󰄬 " + I18n.t("footer_security")
+                font.family: Theme.fontFamily
                 font.pixelSize: 11
                 color: Theme.textDim
             }
 
-            Item { Layout.fillWidth: true }
-
             Text {
                 textFormat: Text.PlainText
-                text: "NetRadar v1.3.3 (MIT)"
+                text: "NetRadar v1.4.0 (MIT)"
+                font.family: Theme.fontFamily
                 font.pixelSize: 11
                 color: Theme.textDim
             }

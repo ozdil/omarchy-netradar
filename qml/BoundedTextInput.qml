@@ -20,11 +20,29 @@ TextEdit {
     selectByMouse: true
     clip: true
 
+    function utf8ByteLength(str) {
+        var bytes = 0;
+        for (var i = 0; i < str.length; i++) {
+            var code = str.charCodeAt(i);
+            if (code < 0x80) {
+                bytes += 1;
+            } else if (code < 0x800) {
+                bytes += 2;
+            } else if (code >= 0xD800 && code <= 0xDBFF) {
+                bytes += 4;
+                i += 1;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
     function insertCleanText(raw) {
         if (readOnly) return;
-        var clean = String(raw || "").replace(/\u0000/g, "");
+        var clean = String(raw || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
         if (!multiline) {
-            clean = clean.replace(/[\r\n\t\v\f]/g, " ");
+            clean = clean.replace(/[\r\n\t]/g, " ");
         }
         var start = Math.min(selectionStart, selectionEnd);
         var end = Math.max(selectionStart, selectionEnd);
@@ -53,6 +71,10 @@ TextEdit {
         pasteProcess.running = true;
     }
 
+    Component.onDestruction: {
+        if (pasteProcess.running) pasteProcess.running = false;
+    }
+
     Process {
         id: pasteProcess
         property int collectedBytes: 0
@@ -66,7 +88,7 @@ TextEdit {
                     pasteProcess.running = false;
                     return;
                 }
-                pasteProcess.collectedBytes += chunk.length;
+                pasteProcess.collectedBytes += control.utf8ByteLength(chunk);
                 if (pasteProcess.collectedBytes > control.maxPasteBytes) {
                     pasteProcess.overflowed = true;
                     pasteProcess.running = false;

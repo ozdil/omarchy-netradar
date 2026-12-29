@@ -90,15 +90,58 @@ struct IpAddrEntry {
     addr_info: Option<Vec<AddrInfo>>,
 }
 
-/// Returns the registry file path in 0600 storage.
-pub fn get_registry_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".local/state/omarchy/netradar/devices.json")
+/// Maximum number of neighbor entries processed per scan.
+pub const MAX_NEIGHBORS: usize = 512;
+
+/// Maximum number of known MAC addresses retained in persistent state.
+pub const MAX_KNOWN_MACS: usize = 2048;
+
+/// Maximum concurrent reverse DNS lookup worker threads.
+const MAX_ACTIVE_RDNS_THREADS: usize = 8;
+
+static ACTIVE_RDNS_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn normalize_mac(mac: &str) -> String {
+    mac.to_ascii_uppercase().replace('-', ":")
+}
+
+/// Returns the registry file path in 0600 storage using XDG_STATE_HOME or HOME/.local/state.
+/// Never falls back to predictable world-writable paths like /tmp.
+pub fn try_get_registry_path() -> io::Result<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let p = PathBuf::from(&xdg);
+        if !xdg.is_empty()
+            && p.is_absolute()
+            && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(p.join("omarchy/netradar/devices.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(&home);
+        if !home.is_empty()
+            && p.is_absolute()
+            && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(p.join(".local/state/omarchy/netradar/devices.json"));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Neither XDG_STATE_HOME nor HOME is set to a valid absolute path",
+    ))
+}
+
+/// Returns the registry file path when XDG_STATE_HOME or HOME is configured.
+pub fn get_registry_path() -> Option<PathBuf> {
+    try_get_registry_path().ok()
 }
 
 /// Loads persistent device registry from 0600 storage.
 pub fn load_registry() -> DeviceRegistry {
-    let path = get_registry_path();
+    let Ok(path) = try_get_registry_path() else {
+        return DeviceRegistry::default();
+    };
     if !path.exists() {
         return DeviceRegistry::default();
     }
@@ -113,7 +156,7 @@ pub fn save_registry(registry: &DeviceRegistry) -> io::Result<()> {
     let serialized = serde_json::to_vec_pretty(registry)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let path = get_registry_path();
+    let path = try_get_registry_path()?;
     security::atomic_write_0600(&path, &serialized)
 }
 
@@ -129,12 +172,12 @@ pub fn save_alias(mac: &str, alias: &str) -> io::Result<()> {
     if !clean_alias.is_empty() && !security::is_valid_alias(clean_alias) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Invalid alias: maximum 64 characters, no control characters allowed",
+            "Invalid alias: maximum 64 characters, no control or bidi characters allowed",
         ));
     }
 
     let mut reg = load_registry();
-    let clean_mac = mac.to_uppercase();
+    let clean_mac = normalize_mac(mac);
     if clean_alias.is_empty() {
         reg.aliases.remove(&clean_mac);
     } else {
@@ -153,7 +196,7 @@ pub fn set_trust(mac: &str, trust: bool) -> io::Result<()> {
     }
 
     let mut reg = load_registry();
-    let clean_mac = mac.to_uppercase();
+    let clean_mac = normalize_mac(mac);
     if trust {
         if !reg.trusted_macs.contains(&clean_mac) {
             reg.trusted_macs.push(clean_mac);
@@ -214,18 +257,19 @@ pub fn read_traffic_stats(iface: &str) -> Option<TrafficStats> {
 
     for line in content.lines() {
         let line = line.trim();
-        if line.starts_with(iface) {
-            if let Some(colon_idx) = line.find(':') {
-                let rest = line[colon_idx + 1..].trim();
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 9 {
-                    let rx = parts[0].parse::<u64>().ok()?;
-                    let tx = parts[8].parse::<u64>().ok()?;
-                    return Some(TrafficStats {
-                        rx_bytes: rx,
-                        tx_bytes: tx,
-                    });
-                }
+        if let Some(colon_idx) = line.find(':') {
+            if line[..colon_idx].trim() != iface {
+                continue;
+            }
+            let rest = line[colon_idx + 1..].trim();
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 9 {
+                let rx = parts[0].parse::<u64>().ok()?;
+                let tx = parts[8].parse::<u64>().ok()?;
+                return Some(TrafficStats {
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                });
             }
         }
     }
@@ -335,13 +379,26 @@ pub fn resolve_hostname_with_cache(
         return String::new();
     }
 
-    // Network reverse DNS with bounded timeout via dedicated worker channel
+    // Network reverse DNS with bounded timeout and concurrency cap via dedicated worker channel
+    if ACTIVE_RDNS_THREADS.load(std::sync::atomic::Ordering::Relaxed) >= MAX_ACTIVE_RDNS_THREADS {
+        return String::new();
+    }
+    ACTIVE_RDNS_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    struct ThreadSlotGuard;
+    impl Drop for ThreadSlotGuard {
+        fn drop(&mut self) {
+            ACTIVE_RDNS_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     let (tx, rx) = std::sync::mpsc::channel();
     let octets = ip.octets();
 
     let spawn_res = std::thread::Builder::new()
         .name("netradar-rdns".into())
         .spawn(move || {
+            let _slot_guard = ThreadSlotGuard;
             let sa = libc::sockaddr_in {
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: 0,
@@ -381,6 +438,7 @@ pub fn resolve_hostname_with_cache(
         });
 
     if spawn_res.is_err() {
+        ACTIVE_RDNS_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         return String::new();
     }
 
@@ -392,28 +450,41 @@ pub fn resolve_hostname_bounded(ip_str: &str, timeout: Duration) -> String {
     resolve_hostname_with_cache(ip_str, None, timeout)
 }
 
-/// Triggers a fast, non-privileged subnet sweep on private RFC 1918 subnets to warm the kernel ARP table.
-/// Sends a single lightweight UDP datagram to port 5353 (mDNS) across the immediate /24 neighborhood.
-/// This causes the Linux kernel network stack to broadcast ARP queries for all local hosts without raw sockets.
-pub fn trigger_active_arp_sweep(local_ip_str: &str, _subnet_mask: u8) {
-    let Ok(local_ip) = local_ip_str.parse::<Ipv4Addr>() else {
+/// Triggers a fast, non-privileged subnet sweep on private RFC 1918 / local subnets (/24 to /30)
+/// to warm the kernel ARP table. Sends a single lightweight UDP datagram to port 5353 (mDNS)
+/// across the bounded local subnet host range without raw sockets.
+pub fn trigger_active_arp_sweep(local_ip_str: &str, subnet_mask: u8) {
+    if !(24..=30).contains(&subnet_mask) {
+        return;
+    }
+    let Some(local_ip) = security::parse_private_target_ipv4(local_ip_str) else {
         return;
     };
-    if !security::is_private_or_local_ipv4(local_ip) {
+    if local_ip.is_loopback() {
         return;
     }
 
-    let octets = local_ip.octets();
+    let ip_u32 = u32::from(local_ip);
+    let mask = (!0u32) << (32 - subnet_mask);
+    let network = ip_u32 & mask;
+    let broadcast = network | !mask;
+    if broadcast <= network + 1 {
+        return;
+    }
+
     let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
         return;
     };
     let _ = socket.set_nonblocking(true);
 
-    for host in 1..=254 {
-        if host == octets[3] {
+    for addr_u32 in (network + 1)..broadcast {
+        if addr_u32 == ip_u32 {
             continue;
         }
-        let target_ip = Ipv4Addr::new(octets[0], octets[1], octets[2], host);
+        let target_ip = Ipv4Addr::from(addr_u32);
+        if !security::is_private_or_local_ipv4(target_ip) {
+            continue;
+        }
         let target_addr = SocketAddr::new(IpAddr::V4(target_ip), 5353);
         let _ = socket.send_to(&[0], target_addr);
     }
@@ -495,20 +566,22 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
     let gateway = default_route.gateway.unwrap_or_else(|| "192.168.1.1".to_string());
     let local_ip = default_route.prefsrc.unwrap_or_else(|| "127.0.0.1".to_string());
 
-    // 2. Get subnet mask
+    // 2. Get subnet mask (strictly validate iface name before passing to ip)
     let mut subnet_mask = 24u8;
-    if let Ok(addr_raw) = security::run_with_monotonic_deadline(
-        "ip",
-        &["-j", "-4", "addr", "show", &iface],
-        Duration::from_millis(800),
-    ) {
-        if let Ok(addr_entries) = serde_json::from_slice::<Vec<IpAddrEntry>>(&addr_raw) {
-            for entry in addr_entries {
-                if let Some(infos) = entry.addr_info {
-                    for info in infos {
-                        if info.local == local_ip {
-                            subnet_mask = info.prefixlen;
-                            break;
+    if security::is_safe_iface(&iface) {
+        if let Ok(addr_raw) = security::run_with_monotonic_deadline(
+            "ip",
+            &["-j", "-4", "addr", "show", "dev", &iface],
+            Duration::from_millis(800),
+        ) {
+            if let Ok(addr_entries) = serde_json::from_slice::<Vec<IpAddrEntry>>(&addr_raw) {
+                for entry in addr_entries {
+                    if let Some(infos) = entry.addr_info {
+                        for info in infos {
+                            if info.local == local_ip && info.prefixlen <= 32 {
+                                subnet_mask = info.prefixlen;
+                                break;
+                            }
                         }
                     }
                 }
@@ -541,7 +614,7 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
     let hosts_cache = load_hosts_map();
 
     // Measure gateway latency if gateway is valid RFC 1918 IPv4
-    let gw_latency = if !gateway.is_empty() {
+    let gw_latency = if security::parse_private_target_ipv4(&gateway).is_some() {
         measure_latency(&gateway)
     } else {
         None
@@ -572,22 +645,19 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
     // Total DNS time budget across all neighbor devices to prevent scan stall
     let dns_budget_start = Instant::now();
 
-    // Process detected neighbor devices
-    for neigh in neighbors {
+    // Process detected neighbor devices (bounded to MAX_NEIGHBORS)
+    for neigh in neighbors.into_iter().take(MAX_NEIGHBORS) {
         let ip = neigh.dst;
         if ip.starts_with("fe80:") || ip.starts_with("ff02:") {
             continue;
         }
 
         // Validate IPv4 and restrict to private/local ranges
-        let Ok(parsed_ip) = ip.parse::<Ipv4Addr>() else {
+        let Some(_parsed_ip) = security::parse_private_target_ipv4(&ip) else {
             continue;
         };
-        if !security::is_private_or_local_ipv4(parsed_ip) {
-            continue;
-        }
 
-        let mac = neigh.lladdr.unwrap_or_else(|| "00:00:00:00:00:00".to_string()).to_uppercase();
+        let mac = normalize_mac(&neigh.lladdr.unwrap_or_else(|| "00:00:00:00:00:00".to_string()));
         if mac == "00:00:00:00:00:00" || mac.is_empty() || !security::is_valid_mac(&mac) {
             continue;
         }
@@ -620,7 +690,9 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
         let scan_elapsed = scan_start.elapsed();
         let dns_elapsed = dns_budget_start.elapsed();
 
-        let hostname = if scan_elapsed < MAX_TOTAL_SCAN_TIME && dns_elapsed < MAX_DNS_SCAN_BUDGET {
+        let hostname = if let Some(cached) = hosts_cache.get(&ip) {
+            cached.clone()
+        } else if scan_elapsed < MAX_TOTAL_SCAN_TIME && dns_elapsed < MAX_DNS_SCAN_BUDGET {
             let remaining_dns = MAX_DNS_SCAN_BUDGET.saturating_sub(dns_elapsed);
             let remaining_scan = MAX_TOTAL_SCAN_TIME.saturating_sub(scan_elapsed);
             let per_lookup_timeout = remaining_dns.min(remaining_scan).min(PER_HOST_DNS_TIMEOUT);
@@ -658,9 +730,13 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
 
         device_map.insert(ip, device);
 
-        // Update known macs registry
+        // Update known macs registry (bounded to MAX_KNOWN_MACS)
         if !reg.known_macs.contains(&mac) {
             reg.known_macs.push(mac);
+            if reg.known_macs.len() > MAX_KNOWN_MACS {
+                let excess = reg.known_macs.len() - MAX_KNOWN_MACS;
+                reg.known_macs.drain(0..excess);
+            }
         }
     }
 
@@ -682,7 +758,7 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
     // Read interface traffic stats
     let traffic = read_traffic_stats(&iface);
 
-    // Sort devices: Gateway first, then Local host, then by IP
+    // Sort devices: Gateway first, then Local host, then by numeric IPv4 octets
     let mut devices: Vec<Device> = device_map.into_values().collect();
     devices.sort_by(|a, b| {
         if a.is_gateway != b.is_gateway {
@@ -691,7 +767,10 @@ pub fn perform_scan(probe_gw_ports: bool) -> io::Result<ScanResult> {
         if a.is_local != b.is_local {
             return b.is_local.cmp(&a.is_local);
         }
-        a.ip.cmp(&b.ip)
+        match (a.ip.parse::<Ipv4Addr>(), b.ip.parse::<Ipv4Addr>()) {
+            (Ok(ip_a), Ok(ip_b)) => ip_a.cmp(&ip_b),
+            _ => a.ip.cmp(&b.ip),
+        }
     });
 
     let duration_ms = scan_start.elapsed().as_millis() as u64;

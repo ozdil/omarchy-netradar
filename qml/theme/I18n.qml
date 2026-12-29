@@ -36,7 +36,11 @@ QtObject {
             "copied": "copied",
             "opening_web": "Opening in browser: ",
             "opening_ssh": "Launching SSH terminal: ",
-            "services_found": "service(s) found"
+            "services_found": "service(s) found",
+            "no_devices": "No devices found.",
+            "no_matches": "No devices matching filters.",
+            "scan_error": "Unable to scan network.",
+            "retry": "Retry"
         },
         "tr": {
             "app_title": "NetRadar",
@@ -66,7 +70,11 @@ QtObject {
             "copied": "kopyalandı",
             "opening_web": "Tarayıcıda açılıyor: ",
             "opening_ssh": "SSH Terminali Başlatıldı: ",
-            "services_found": "servis bulundu"
+            "services_found": "servis bulundu",
+            "no_devices": "Cihaz bulunamadı.",
+            "no_matches": "Filtreyle eşleşen cihaz yok.",
+            "scan_error": "Ağ taranamadı.",
+            "retry": "Tekrar Dene"
         }
     })
 

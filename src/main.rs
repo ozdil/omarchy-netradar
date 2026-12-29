@@ -1,8 +1,9 @@
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::process;
 
 use netradar_engine::{scanner, security};
+use serde_json::json;
 
 fn print_usage() {
     println!(
@@ -27,6 +28,18 @@ fn print_usage() {
     println!("  --help, -h             Show this help message");
 }
 
+fn require_private_ipv4(ip: &str, flag: &str) -> std::net::Ipv4Addr {
+    let Ok(parsed_ip) = ip.parse::<std::net::Ipv4Addr>() else {
+        eprintln!("Error: Invalid IPv4 address for {}", flag);
+        process::exit(1);
+    };
+    if ip.starts_with('-') || !security::is_private_or_local_ipv4(parsed_ip) {
+        eprintln!("Error: Target IP must be in private or local subnet");
+        process::exit(1);
+    }
+    parsed_ip
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -45,21 +58,10 @@ fn main() {
                     eprintln!("Error: Missing IP address for --ping");
                     process::exit(1);
                 }
-                let ip = &args[2];
-                let Ok(parsed_ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                    eprintln!("Error: Invalid IPv4 address for --ping");
-                    process::exit(1);
-                };
-                if !security::is_private_or_local_ipv4(parsed_ip) {
-                    eprintln!("Error: Target IP must be in private or local subnet");
-                    process::exit(1);
-                }
-                let lat = scanner::measure_latency(ip);
-                println!(
-                    "{{\"ip\":\"{}\",\"latency_ms\":{}}}",
-                    ip,
-                    lat.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string())
-                );
+                let parsed_ip = require_private_ipv4(&args[2], "--ping");
+                let ip_str = parsed_ip.to_string();
+                let lat = scanner::measure_latency(&ip_str);
+                println!("{}", json!({ "ip": ip_str, "latency_ms": lat }));
                 return;
             }
             "--probe" => {
@@ -67,21 +69,10 @@ fn main() {
                     eprintln!("Error: Missing IP address for --probe");
                     process::exit(1);
                 }
-                let ip = &args[2];
-                let Ok(parsed_ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                    eprintln!("Error: Invalid IPv4 address for --probe");
-                    process::exit(1);
-                };
-                if !security::is_private_or_local_ipv4(parsed_ip) {
-                    eprintln!("Error: Target IP must be in private or local subnet");
-                    process::exit(1);
-                }
-                let services = scanner::probe_services(ip);
-                if let Ok(json) = serde_json::to_string(&services) {
-                    println!("{{\"ip\":\"{}\",\"services\":{}}}", ip, json);
-                } else {
-                    println!("{{\"ip\":\"{}\",\"services\":[]}}", ip);
-                }
+                let parsed_ip = require_private_ipv4(&args[2], "--probe");
+                let ip_str = parsed_ip.to_string();
+                let services = scanner::probe_services(&ip_str);
+                println!("{}", json!({ "ip": ip_str, "services": services }));
                 return;
             }
             "--set-alias" => {
@@ -90,30 +81,38 @@ fn main() {
                     process::exit(1);
                 }
                 let mac = &args[2];
+                if !security::is_valid_mac(mac) {
+                    eprintln!("Error: Invalid MAC address format (expected AA:BB:CC:DD:EE:FF)");
+                    process::exit(1);
+                }
                 let alias = if args.len() >= 4 {
                     args[3].clone()
                 } else {
                     let mut input = String::new();
-                    let mut handle = io::stdin().take(256);
-                    if let Err(e) = handle.read_to_string(&mut input) {
+                    let mut reader = io::BufReader::new(io::stdin().take(258));
+                    if let Err(e) = reader.read_line(&mut input) {
                         eprintln!("Error reading alias from stdin: {}", e);
                         process::exit(1);
                     }
                     input.trim_end_matches(['\r', '\n']).to_string()
                 };
-                if !security::is_valid_mac(mac) {
-                    eprintln!("Error: Invalid MAC address format (expected AA:BB:CC:DD:EE:FF)");
-                    process::exit(1);
-                }
                 if !alias.trim().is_empty() && !security::is_valid_alias(&alias) {
-                    eprintln!("Error: Invalid alias (maximum 64 characters, no control characters)");
+                    eprintln!("Error: Invalid alias (maximum 64 characters, no control or bidi characters)");
                     process::exit(1);
                 }
-                if let Err(e) = scanner::save_alias(mac, &alias) {
+                let clean_alias = alias.trim();
+                if let Err(e) = scanner::save_alias(mac, clean_alias) {
                     eprintln!("Failed to save alias: {}", e);
                     process::exit(1);
                 }
-                println!("{{\"success\":true,\"mac\":\"{}\",\"alias\":\"{}\"}}", mac, alias);
+                println!(
+                    "{}",
+                    json!({
+                        "success": true,
+                        "mac": mac.to_ascii_uppercase().replace('-', ":"),
+                        "alias": clean_alias
+                    })
+                );
                 return;
             }
             "--trust" => {
@@ -130,7 +129,14 @@ fn main() {
                     eprintln!("Failed to set trust: {}", e);
                     process::exit(1);
                 }
-                println!("{{\"success\":true,\"mac\":\"{}\",\"is_trusted\":true}}", mac);
+                println!(
+                    "{}",
+                    json!({
+                        "success": true,
+                        "mac": mac.to_ascii_uppercase().replace('-', ":"),
+                        "is_trusted": true
+                    })
+                );
                 return;
             }
             "--untrust" => {
@@ -147,7 +153,14 @@ fn main() {
                     eprintln!("Failed to remove trust: {}", e);
                     process::exit(1);
                 }
-                println!("{{\"success\":true,\"mac\":\"{}\",\"is_trusted\":false}}", mac);
+                println!(
+                    "{}",
+                    json!({
+                        "success": true,
+                        "mac": mac.to_ascii_uppercase().replace('-', ":"),
+                        "is_trusted": false
+                    })
+                );
                 return;
             }
             "--traffic" => {
@@ -157,11 +170,7 @@ fn main() {
                     process::exit(1);
                 }
                 let stats = scanner::read_traffic_stats(iface);
-                if let Ok(json) = serde_json::to_string(&stats) {
-                    println!("{}", json);
-                } else {
-                    println!("null");
-                }
+                println!("{}", json!(stats));
                 return;
             }
             "--ssh" => {
@@ -169,38 +178,32 @@ fn main() {
                     eprintln!("Error: Missing IP address for --ssh");
                     process::exit(1);
                 }
-                let ip = &args[2];
-                let Ok(parsed_ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                    eprintln!("Error: Invalid IPv4 address for --ssh");
+                let parsed_ip = require_private_ipv4(&args[2], "--ssh");
+                let ip_str = parsed_ip.to_string();
+                let Some(ssh_args) = security::build_ssh_args(&ip_str) else {
+                    eprintln!("Error: Refusing invalid SSH target");
                     process::exit(1);
                 };
-                if !security::is_private_or_local_ipv4(parsed_ip) {
-                    eprintln!("Error: Target IP must be in private or local subnet");
-                    process::exit(1);
+                let launchers: [(&str, &[&str]); 5] = [
+                    ("xdg-terminal-exec", &["--", "ssh"]),
+                    ("ghostty", &["-e", "ssh"]),
+                    ("foot", &["--", "ssh"]),
+                    ("alacritty", &["-e", "ssh"]),
+                    ("kitty", &["--", "ssh"]),
+                ];
+                let mut launched = false;
+                for (bin, prefix) in launchers {
+                    let mut cmd = std::process::Command::new(bin);
+                    cmd.args(prefix);
+                    cmd.args(&ssh_args);
+                    if cmd.spawn().is_ok() {
+                        launched = true;
+                        break;
+                    }
                 }
-                let ip_str = ip.to_string();
-                let spawned = std::process::Command::new("xdg-terminal-exec")
-                    .args(["--", "ssh", "--", &ip_str])
-                    .spawn();
-                if spawned.is_err() {
-                    let _ = std::process::Command::new("ghostty")
-                        .args(["-e", "ssh", "--", &ip_str])
-                        .spawn()
-                        .or_else(|_| {
-                            std::process::Command::new("foot")
-                                .args(["ssh", "--", &ip_str])
-                                .spawn()
-                        })
-                        .or_else(|_| {
-                            std::process::Command::new("alacritty")
-                                .args(["-e", "ssh", "--", &ip_str])
-                                .spawn()
-                        })
-                        .or_else(|_| {
-                            std::process::Command::new("kitty")
-                                .args(["ssh", "--", &ip_str])
-                                .spawn()
-                        });
+                if !launched {
+                    eprintln!("Error: Failed to spawn any supported terminal emulator for SSH");
+                    process::exit(1);
                 }
                 return;
             }
@@ -209,31 +212,43 @@ fn main() {
                     eprintln!("Error: Missing IP address for --web");
                     process::exit(1);
                 }
-                let ip = &args[2];
-                let Ok(parsed_ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                    eprintln!("Error: Invalid IPv4 address for --web");
+                let parsed_ip = require_private_ipv4(&args[2], "--web");
+                let port: u16 = if let Some(raw_port) = args.get(3) {
+                    if raw_port.is_empty()
+                        || raw_port.starts_with('0')
+                        || !raw_port.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        eprintln!("Error: Invalid port for --web (expected 1-65535)");
+                        process::exit(1);
+                    }
+                    match raw_port.parse::<u16>() {
+                        Ok(p) if p >= 1 => p,
+                        _ => {
+                            eprintln!("Error: Invalid port for --web (expected 1-65535)");
+                            process::exit(1);
+                        }
+                    }
+                } else {
+                    80
+                };
+                let ip_str = parsed_ip.to_string();
+                let Some(url) = security::build_web_url(&ip_str, port) else {
+                    eprintln!("Error: Refusing invalid web launcher URL");
                     process::exit(1);
                 };
-                if !security::is_private_or_local_ipv4(parsed_ip) {
-                    eprintln!("Error: Target IP must be in private or local subnet");
+                if let Err(e) = std::process::Command::new("xdg-open")
+                    .args(["--", &url])
+                    .spawn()
+                {
+                    eprintln!("Error: Failed to launch xdg-open: {}", e);
                     process::exit(1);
                 }
-                let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(80);
-                let proto = if port == 443 { "https" } else { "http" };
-                let url = if port == 80 || port == 443 {
-                    format!("{}://{}", proto, ip)
-                } else {
-                    format!("{}://{}:{}", proto, ip, port)
-                };
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&url)
-                    .spawn();
                 return;
             }
             "--status" => {
                 match scanner::perform_scan(false) {
                     Ok(res) => {
-                        let spoof = if res.arp_spoof_warning { " [ARP SPOOFING ALERTI!]" } else { "" };
+                        let spoof = if res.arp_spoof_warning { " [ARP SPOOFING ALERT!]" } else { "" };
                         println!(
                             "󰈀 NetRadar: {} devices on {} ({}/{}) • GW: {}{}",
                             res.device_count, res.interface, res.local_ip, res.subnet_mask, res.gateway, spoof
@@ -262,12 +277,12 @@ fn main() {
             if let Ok(json) = serde_json::to_string(&result) {
                 println!("{}", json);
             } else {
-                eprintln!("Failed to serialize scan result");
+                eprintln!("{}", json!({ "error": "Failed to serialize scan result" }));
                 process::exit(1);
             }
         }
         Err(e) => {
-            eprintln!("{{\"error\":\"{}\"}}", e);
+            eprintln!("{}", json!({ "error": e.to_string() }));
             process::exit(1);
         }
     }

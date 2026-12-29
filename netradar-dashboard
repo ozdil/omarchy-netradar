@@ -2,23 +2,58 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="${HOME}/.local/bin/netradar-engine"
-SHARE_DIR="${HOME}/.local/share/omarchy-netradar"
-PLUGIN_DIR="${HOME}/.config/omarchy/plugins/ozdil.netradar"
-DEV_DIR="${HOME}/Projects/omarchy/omarchy-netradar"
+DATA_HOME="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME:-}/.config}"
+BIN="${NETRADAR_ENGINE_BIN:-${HOME:-}/.local/bin/netradar-engine}"
+SHARE_DIR="${DATA_HOME}/omarchy-netradar"
+PLUGIN_DIR="${CONFIG_HOME}/omarchy/plugins/ozdil.netradar"
+DEV_DIR="${HOME:-}/Projects/omarchy/omarchy-netradar"
 SYS_SHARE_DIR="/usr/share/omarchy-netradar"
+
+STANDALONE=false
+CLI_MODE=false
+CLI_ARGS=()
+
+for arg in "$@"; do
+    case "${arg}" in
+        --standalone)
+            STANDALONE=true
+            ;;
+        --cli)
+            CLI_MODE=true
+            ;;
+        *)
+            CLI_ARGS+=("${arg}")
+            ;;
+    esac
+done
 
 if [[ ! -x "${BIN}" ]]; then
     if [[ -x "/usr/bin/netradar-engine" ]]; then
         BIN="/usr/bin/netradar-engine"
-    elif [[ -x "${DEV_DIR}/target/release/netradar-engine" ]]; then
-        BIN="${DEV_DIR}/target/release/netradar-engine"
+    elif [[ -x "${SCRIPT_DIR}/target/release/netradar-engine" ]]; then
+        BIN="${SCRIPT_DIR}/target/release/netradar-engine"
     elif [[ -x "${SCRIPT_DIR}/netradar-engine" ]]; then
         BIN="${SCRIPT_DIR}/netradar-engine"
+    elif [[ -x "${DEV_DIR}/target/release/netradar-engine" ]]; then
+        BIN="${DEV_DIR}/target/release/netradar-engine"
     fi
 fi
 
+if [[ ! -x "${BIN}" ]]; then
+    echo "Error: netradar-engine binary not found." >&2
+    exit 1
+fi
+
 export NETRADAR_ENGINE_BIN="${BIN}"
+
+if [[ "${CLI_MODE}" == true ]]; then
+    if [[ ${#CLI_ARGS[@]} -gt 0 ]]; then
+        exec "${BIN}" "${CLI_ARGS[@]}"
+    else
+        exec "${BIN}" --status
+    fi
+fi
 
 if [[ -f "${SCRIPT_DIR}/qml/shell.qml" ]]; then
     SHELL_QML="${SCRIPT_DIR}/qml/shell.qml"
@@ -34,16 +69,62 @@ else
     SHELL_QML=""
 fi
 
-# Try toggling existing dashboard window if already running
+CLEAN_ENV=(
+    "PATH=${PATH:-/usr/bin:/bin}"
+    "NETRADAR_ENGINE_BIN=${BIN}"
+)
+
+for var_name in \
+    HOME \
+    USER \
+    LOGNAME \
+    OMARCHY_PATH \
+    XDG_STATE_HOME \
+    XDG_DATA_HOME \
+    XDG_CONFIG_HOME \
+    XDG_CACHE_HOME \
+    XDG_RUNTIME_DIR \
+    WAYLAND_DISPLAY \
+    DISPLAY \
+    DBUS_SESSION_BUS_ADDRESS \
+    XDG_CURRENT_DESKTOP \
+    XDG_SESSION_TYPE \
+    HYPRLAND_INSTANCE_SIGNATURE \
+    QT_QPA_PLATFORM \
+    LANG \
+    LC_ALL
+do
+    if [[ -n "${!var_name:-}" ]]; then
+        CLEAN_ENV+=("${var_name}=${!var_name}")
+    fi
+done
+
+# Prefer toggling the Omarchy 4.6 bar widget panel unless --standalone is requested
+if [[ "${STANDALONE}" == false ]]; then
+    OMARCHY_SHELL_BIN=""
+    if [[ -x "/usr/bin/omarchy-shell" ]]; then
+        OMARCHY_SHELL_BIN="/usr/bin/omarchy-shell"
+    elif [[ -n "${OMARCHY_PATH:-}" && -x "${OMARCHY_PATH}/bin/omarchy-shell" ]]; then
+        OMARCHY_SHELL_BIN="${OMARCHY_PATH}/bin/omarchy-shell"
+    fi
+
+    if [[ -n "${OMARCHY_SHELL_BIN}" ]]; then
+        if env -i "${CLEAN_ENV[@]}" "${OMARCHY_SHELL_BIN}" ozdil.netradar toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+    fi
+fi
+
+# Try toggling existing standalone dashboard window if already running
 if command -v quickshell >/dev/null 2>&1 && [[ -n "${SHELL_QML}" ]]; then
-    if quickshell ipc -p "${SHELL_QML}" call ozdil.netradar.window toggle >/dev/null 2>&1; then
+    if env -i "${CLEAN_ENV[@]}" quickshell ipc -p "${SHELL_QML}" call ozdil.netradar.window toggle >/dev/null 2>&1; then
         exit 0
     fi
 fi
 
 # Launch standalone GUI dashboard if quickshell exists
 if command -v quickshell >/dev/null 2>&1 && [[ -n "${SHELL_QML}" ]]; then
-    exec quickshell -p "${SHELL_QML}"
+    exec env -i "${CLEAN_ENV[@]}" quickshell -p "${SHELL_QML}"
 else
     exec "${BIN}" --status
 fi

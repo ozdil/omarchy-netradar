@@ -2,9 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 BIN="${HOME}/.local/bin/netradar-engine"
-SHARE_DIR="${HOME}/.local/share/omarchy-netradar"
-PLUGIN_DIR="${HOME}/.config/omarchy/plugins/ozdil.netradar"
+SHARE_DIR="${DATA_HOME}/omarchy-netradar"
+PLUGIN_DIR="${CONFIG_HOME}/omarchy/plugins/ozdil.netradar"
 DEV_DIR="${HOME}/Projects/omarchy/omarchy-netradar"
 SYS_SHARE_DIR="/usr/share/omarchy-netradar"
 
@@ -12,13 +14,18 @@ SYS_SHARE_DIR="/usr/share/omarchy-netradar"
 if [[ ! -x "${BIN}" ]]; then
     if [[ -x "/usr/bin/netradar-engine" ]]; then
         BIN="/usr/bin/netradar-engine"
-    elif [[ -x "${DEV_DIR}/target/release/netradar-engine" ]]; then
-        BIN="${DEV_DIR}/target/release/netradar-engine"
     elif [[ -x "${SCRIPT_DIR}/target/release/netradar-engine" ]]; then
         BIN="${SCRIPT_DIR}/target/release/netradar-engine"
     elif [[ -x "${SCRIPT_DIR}/netradar-engine" ]]; then
         BIN="${SCRIPT_DIR}/netradar-engine"
+    elif [[ -x "${DEV_DIR}/target/release/netradar-engine" ]]; then
+        BIN="${DEV_DIR}/target/release/netradar-engine"
     fi
+fi
+
+if [[ ! -x "${BIN}" ]]; then
+    echo "Error: netradar-engine binary not found." >&2
+    exit 1
 fi
 
 export NETRADAR_ENGINE_BIN="${BIN}"
